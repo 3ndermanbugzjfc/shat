@@ -1,7 +1,7 @@
 use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, ops::{Range}, sync::{Arc, Mutex}, thread};
 
 use itertools::Itertools;
-use log::info;
+use log::{debug, info};
 use num_traits::SaturatingAdd;
 use sha2::{Digest, Sha256};
 
@@ -66,28 +66,30 @@ fn verify_input_hash(hash: &str) {
 
 pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>) {
     for cap in 1..=shared.buf_cap {
-        let mut buf = vec![0; cap.try_into().unwrap_or(usize::MAX)];
+        let size = cap.try_into().unwrap_or(usize::MAX);
+        let mut buf = vec![0; size];
         let max_index = buf.len() - 1;
         buf_dfs(id, Arc::clone(&shared), responsibility.clone(), &mut buf, max_index);
+        debug!("[Task {id}] expanding to {size} bytes");
     }
 
     info!("[Task {id}] stopping: reached memory / architecture limit");
 }
 
-fn buf_dfs(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>, buf: &mut Vec<Byte>, index: usize) {
+fn buf_dfs(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>, buf: &mut [Byte], index: usize) {
     for byte in responsibility.clone() {
+        *buf.get_mut(index).unwrap_or_else(|| panic!("buf is prealloc to at least {index} bytes")) = byte;
+        if index > 0 {
+            buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1);
+        }
+
         let mut hasher = Sha256::new();
-        buf[index] = byte;
         hasher.update(&buf);
 
         let hashed = hex::encode(hasher.finalize());
         let matching = compare_hash_right_to_left(&shared.hash, &hashed);
         if set_most_matching(id, &shared, matching) {
             report_matching(id, &shared, matching, buf);
-        }
-
-        if index > 0 {
-            buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1);
         }
     }
 }
@@ -118,7 +120,7 @@ fn set_most_matching(id: usize, shared: &Shared, matching: &str) -> bool {
 }
 
 
-fn report_matching(id: usize, shared: &Shared, matching: &str, buf: &Vec<Byte>) {
+fn report_matching(id: usize, shared: &Shared, matching: &str, buf: &[Byte]) {
     info!("[Task {id}] {} chars matching ({matching})", matching.len());
     {
         let mut file = shared.buf_file.lock().expect("failed to lock buf_file mutex");
