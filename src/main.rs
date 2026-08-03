@@ -8,7 +8,6 @@ use num_traits::SaturatingAdd;
 type Byte = u8;
 pub struct Shared {
     hash: String,
-    buf_cap: u64,
     bufs_home: PathBuf,
     most_matching: Mutex<usize>,
     hash_shader_exe: PathBuf,
@@ -22,19 +21,14 @@ fn main() {
     let hash: String = std::env::args().nth(1).expect("no hash provided");
     verify_input_hash(&hash);
     let cores: usize = thread::available_parallelism().expect("failed to get CPU core count").into();
-    let ram_kb = sys_info::mem_info().expect("failed to get remaining RAM").avail;
-    let ram_kb_core = ram_kb / 2 / cores as u64;
-    let buf_cap_display = ram_kb_core / 1024;
-    let buf_cap = buf_cap_display * 1024;
 
     let path = "./payload";
     let hash_shader_exe = env!("CARGO_BIN_FILE_SHA256_RGPU_sha256_rgpu");
-    info!("Spawning {cores} threaded tasks, each limited to {buf_cap_display} MiB");
+    info!("Spawning {cores} threaded tasks");
     info!("Highest matching payloads written to {path}");
     info!("Hash computation executable: {hash_shader_exe}");
     let shared = Arc::new(Shared {
         hash,
-        buf_cap,
         bufs_home: PathBuf::from("/tmp/shat"),
         most_matching: Mutex::new(0),
         hash_shader_exe: PathBuf::from(hash_shader_exe),
@@ -76,7 +70,7 @@ pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>) {
     let mut dir = shared.bufs_home.clone();
     dir.push(format!("{id}"));
 
-    for cap in 1..=shared.buf_cap {
+    for cap in 1.. {
         let _ = fs::remove_dir(&dir);
         fs::create_dir_all(&dir).expect("failed to create bufs dir");
 
