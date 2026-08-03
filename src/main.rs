@@ -1,6 +1,5 @@
-use std::{ops::{Add, Range}, sync::{Arc, Mutex}, thread};
+use std::{fs::{File, OpenOptions}, io::Write, ops::{Add, Range}, sync::{Arc, Mutex}, thread};
 
-use base64::{prelude::BASE64_STANDARD, Engine};
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
 
@@ -9,6 +8,7 @@ type Byte = u8;
 pub struct Shared {
     hash: String,
     buf_cap: u64,
+    buf_file: Mutex<File>,
     most_matching: Mutex<usize>
 }
 
@@ -21,8 +21,11 @@ fn main() {
     let buf_cap_display = ram_kb_core / 1024;
     let buf_cap = buf_cap_display * 1024;
 
+    let path = "./payload";
     println!("Spawning {cores} threaded tasks, each limited to {buf_cap_display} MiB");
-    let shared = Arc::new(Shared { hash, buf_cap, most_matching: Mutex::new(0) });
+    println!("Highest matching payloads written to {path}");
+    let buf_file = OpenOptions::new().write(true).create(true).truncate(true).open(path).expect("failed to open {path}");
+    let shared = Arc::new(Shared { hash, buf_cap, buf_file: Mutex::new(buf_file), most_matching: Mutex::new(0) });
 
     let responsibility_size = Byte::MAX / cores as Byte;
     let mut responsibility = 0..responsibility_size;
@@ -70,12 +73,22 @@ pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>, mut buf
 
             let hashed = hex::encode(hasher.finalize());
             let matching = compare_hash_right_to_left(&shared.hash, &hashed);
-            {
+            let report_matching = {
                 let mut most_matching = shared.most_matching.lock().expect("failed to lock most_matching mutex");
                 if matching.len() > *most_matching {
                     *most_matching = matching.len();
-                    let b64 = BASE64_STANDARD.encode(&buf);
-                    println!("{} chars matching ({matching}), data b64: {b64}", matching.len());
+
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if report_matching {
+                println!("{} chars matching ({matching})", matching.len());
+                {
+                    let mut file = shared.buf_file.lock().expect("failed to lock buf_file mutex");
+                    file.write_all(&buf).expect("failed to write buf");
                 }
             }
         }
