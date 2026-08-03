@@ -1,4 +1,4 @@
-use std::{fs::{File, OpenOptions}, io::Write, ops::{Add, Range}, sync::{Arc, Mutex}, thread};
+use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, ops::{Add, Range}, sync::{Arc, Mutex}, thread};
 
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
@@ -88,7 +88,10 @@ pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>, mut buf
                 println!("{} chars matching ({matching})", matching.len());
                 {
                     let mut file = shared.buf_file.lock().expect("failed to lock buf_file mutex");
+                    file.set_len(0).expect("failed to truncate buf_file");
+                    file.seek(SeekFrom::Start(0)).expect("failed to seek buf_file");
                     file.write_all(&buf).expect("failed to write buf");
+                    file.flush().expect("failed to flush buf_file");
                 }
             }
         }
