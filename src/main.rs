@@ -1,8 +1,8 @@
-use core::panic;
+use core::{panic};
 use std::{env, fs::{self}, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}, thread};
 
 use itertools::Itertools;
-use log::info;
+use log::{error, info};
 use num_traits::SaturatingAdd;
 
 type Byte = u8;
@@ -12,6 +12,7 @@ type Byte = u8;
 const BATCH: usize = 1024;
 pub struct Shared {
     hash: String,
+    buf_file_lock: Mutex<PathBuf>,
     bufs_home: PathBuf,
     most_matching: Mutex<usize>,
     hash_shader_exe: PathBuf,
@@ -34,6 +35,7 @@ fn main() {
     let shared = Arc::new(Shared {
         hash,
         bufs_home: PathBuf::from("/tmp/shat"),
+        buf_file_lock: Mutex::new(PathBuf::from(path)),
         most_matching: Mutex::new(0),
         hash_shader_exe: PathBuf::from(hash_shader_exe),
     });
@@ -82,11 +84,17 @@ pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>) {
         let mut buf = vec![0; size];
         let max_index = buf.len() - 1;
         let mut buf_files = Vec::with_capacity(BATCH);
-        buf_files = buf_dfs(id, Arc::clone(&shared), responsibility.clone(), &mut buf, max_index, &dir, buf_files);
+        buf_files = match buf_dfs(id, Arc::clone(&shared), responsibility.clone(), &mut buf, max_index, &dir, buf_files) {
+            Ok(buf_files) => buf_files,
+            Err(err) => {
+                error!("[Task {id}] failed to generate batch: {err}");
+                continue;
+            },
+        };
 
         // Hash the final partial batch left over by the DFS.
         if !buf_files.is_empty() {
-            process_batch(id, &shared, &buf_files);
+            process_batch(id, &shared, &buf_files).unwrap_or_else(|err| error!("[Task {id}] failed to process batch: {err}"));
         }
     }
 
@@ -104,35 +112,36 @@ fn buf_dfs(
     index: usize,
     buf_dir: &Path,
     mut buf_files: Vec<PathBuf>,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, String> {
     for byte in responsibility.clone() {
-        *buf.get_mut(index).unwrap_or_else(|| panic!("buf is prealloc to at least {index} bytes")) = byte;
+        let Some(slot) = buf.get_mut(index) else { return Err(format!("buf is prealloc to at least {index} bytes")); };
+        *slot = byte;
         if index > 0 {
-            buf_files = buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1, buf_dir, buf_files);
+            buf_files = buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1, buf_dir, buf_files)?;
         }
 
         let mut path = buf_dir.to_path_buf();
         let file_id = buf_files.len();
         path.push(format!("{file_id}"));
-        fs::write(&path, &buf).unwrap_or_else(|_| panic!("failed to write {}", path.to_string_lossy()));
+        fs::write(&path, &buf).unwrap_or_else(|_| error!("failed to write {}", path.to_string_lossy()));
         buf_files.push(path);
 
         if buf_files.len() >= BATCH {
-            process_batch(id, &shared, &buf_files);
+            process_batch(id, &shared, &buf_files)?;
             buf_files.clear();
         }
     }
 
-    buf_files
+    Ok(buf_files)
 }
 
 /// Runs the hash shader over a batch of candidate files and records any that
 /// improve on the best suffix match seen so far.
-fn process_batch(id: usize, shared: &Shared, buf_files: &[PathBuf]) {
+fn process_batch(id: usize, shared: &Shared, buf_files: &[PathBuf]) -> Result<(), String> {
     let output = std::process::Command::new(&shared.hash_shader_exe)
         .args(buf_files)
         .output()
-        .expect("Failed to run sha256_rgpu")
+        .map_err(|err| format!("failed to run sha256_rgpu: {err}"))?
         .stdout;
     let output = String::from_utf8_lossy(&output);
     let hashes: Vec<(&str, &str)> = output.lines()
@@ -144,10 +153,12 @@ fn process_batch(id: usize, shared: &Shared, buf_files: &[PathBuf]) {
 
     for (hash, file) in hashes {
         let matching = compare_hash_right_to_left(&shared.hash, hash);
-        if set_most_matching(id, shared, matching) {
-            report_matching(id, matching, file);
+        if set_most_matching(shared, matching)? {
+            report_matching(id, shared, matching, file)?;
         }
     }
+
+    Ok(())
 }
 
 /// Returns the matching characters.
@@ -164,21 +175,30 @@ fn compare_hash_right_to_left<'a>(hash: &str, hashed: &'a str) -> &'a str {
     &hashed[split..]
 }
 
-fn set_most_matching(id: usize, shared: &Shared, matching: &str) -> bool {
-    let mut most_matching = shared.most_matching.lock().unwrap_or_else(|_| panic!("[Task {id}] failed to lock most_matching mutex"));
+fn set_most_matching(shared: &Shared, matching: &str) -> Result<bool, String> {
+    let mut most_matching = shared.most_matching.lock().map_err(|err| format!("failed to lock most_matching: {err}"))?;
+
     if matching.len() > *most_matching {
         *most_matching = matching.len();
 
-        true
+        Ok(true)
     } else {
-        false
+        Ok(false)
     }
 }
 
 
-fn report_matching(id: usize, matching: &str, buf_file: &str) {
+fn report_matching(id: usize, shared: &Shared, matching: &str, buf_file: &str) -> Result<(), String> {
     let len = matching.len();
-    info!("[Task {id}] {len} chars matching ({matching}): {buf_file}");
+    info!("[Task {id}] {len} chars matching ({matching})");
+    {
+        let lock = shared.buf_file_lock.lock().map_err(|err| format!("failed to lock buf_file_lock: {err}"))?;
+        let copy_to = &*lock;
+        let _ = fs::remove_file(copy_to);
+        fs::copy(buf_file, copy_to).map_err(|err| format!("failed to copy buf_file: {err}"))?;
+    }
+
+    Ok(())
 }
 
 fn shift_range<T: SaturatingAdd<Output = T>>(range: &Range<T>, size: &T) -> Range<T> {
