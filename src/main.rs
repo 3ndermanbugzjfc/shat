@@ -6,6 +6,10 @@ use log::info;
 use num_traits::SaturatingAdd;
 
 type Byte = u8;
+
+/// Max candidate files per `sha256_rgpu` invocation. Bounds argv length and
+/// on-disk file count; slots are reused after each batch is hashed.
+const BATCH: usize = 1024;
 pub struct Shared {
     hash: String,
     bufs_home: PathBuf,
@@ -77,35 +81,23 @@ pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>) {
         let size = cap.try_into().unwrap_or(usize::MAX);
         let mut buf = vec![0; size];
         let max_index = buf.len() - 1;
-        let mut buf_files = Vec::with_capacity((responsibility.end - responsibility.start) as usize);
-        buf_files = buf_dfs(Arc::clone(&shared), responsibility.clone(), &mut buf, max_index, &dir, buf_files);
+        let mut buf_files = Vec::with_capacity(BATCH);
+        buf_files = buf_dfs(id, Arc::clone(&shared), responsibility.clone(), &mut buf, max_index, &dir, buf_files);
 
-        let output = std::process::Command::new(&shared.hash_shader_exe)
-            .args(buf_files)
-            .output()
-            .expect("Failed to run sha256_rgpu")
-            .stdout;
-        let output = String::from_utf8_lossy(&output);
-        let hashes: Vec<(&str, &str)> = output.lines()
-            .filter_map(|line| {
-                let mut blocks = line.split_whitespace();
-                blocks.next().zip(blocks.next())
-            })
-            .collect();
-
-        for (hash, file) in hashes {
-            let matching = compare_hash_right_to_left(&shared.hash, hash);
-            if set_most_matching(id, &shared, matching) {
-                report_matching(id, matching, file);
-            }
+        // Hash the final partial batch left over by the DFS.
+        if !buf_files.is_empty() {
+            process_batch(id, &shared, &buf_files);
         }
     }
 
     info!("[Task {id}] stopping: reached memory / architecture limit");
 }
 
-/// Returns a list of paths to buffer files.
+/// Returns the paths of the candidate files that did not fill a whole batch.
+/// Full batches are hashed and their file slots reused as the DFS proceeds, so
+/// argv length and on-disk file count stay bounded by [`BATCH`].
 fn buf_dfs(
+    id: usize,
     shared: Arc<Shared>,
     responsibility: Range<Byte>,
     buf: &mut [Byte],
@@ -116,7 +108,7 @@ fn buf_dfs(
     for byte in responsibility.clone() {
         *buf.get_mut(index).unwrap_or_else(|| panic!("buf is prealloc to at least {index} bytes")) = byte;
         if index > 0 {
-            buf_files = buf_dfs(Arc::clone(&shared), responsibility.clone(), buf, index - 1, buf_dir, buf_files);
+            buf_files = buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1, buf_dir, buf_files);
         }
 
         let mut path = buf_dir.to_path_buf();
@@ -124,9 +116,38 @@ fn buf_dfs(
         path.push(format!("{file_id}"));
         fs::write(&path, &buf).unwrap_or_else(|_| panic!("failed to write {}", path.to_string_lossy()));
         buf_files.push(path);
+
+        if buf_files.len() >= BATCH {
+            process_batch(id, &shared, &buf_files);
+            buf_files.clear();
+        }
     }
 
     buf_files
+}
+
+/// Runs the hash shader over a batch of candidate files and records any that
+/// improve on the best suffix match seen so far.
+fn process_batch(id: usize, shared: &Shared, buf_files: &[PathBuf]) {
+    let output = std::process::Command::new(&shared.hash_shader_exe)
+        .args(buf_files)
+        .output()
+        .expect("Failed to run sha256_rgpu")
+        .stdout;
+    let output = String::from_utf8_lossy(&output);
+    let hashes: Vec<(&str, &str)> = output.lines()
+        .filter_map(|line| {
+            let mut blocks = line.split_whitespace();
+            blocks.next().zip(blocks.next())
+        })
+        .collect();
+
+    for (hash, file) in hashes {
+        let matching = compare_hash_right_to_left(&shared.hash, hash);
+        if set_most_matching(id, shared, matching) {
+            report_matching(id, matching, file);
+        }
+    }
 }
 
 /// Returns the matching characters.
