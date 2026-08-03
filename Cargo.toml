@@ -9,5 +9,5 @@ hex = "0.4.3"
 itertools = "0.15.0"
 log = "0.4.33"
 num-traits = "0.2.19"
-sha2 = "0.11.0"
+sha256_rgpu = { git = "https://github.com/Endermanbugzjfc/hash-shader", version = "0.2.0", artifact = "bin" }
 sys-info = "0.9.1"

@@ -1,16 +1,17 @@
-use std::{fs::{File, OpenOptions}, io::{Seek, SeekFrom, Write}, ops::{Range}, sync::{Arc, Mutex}, thread};
+use core::panic;
+use std::{env, fs::{self}, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}, thread};
 
 use itertools::Itertools;
-use log::{debug, info};
+use log::info;
 use num_traits::SaturatingAdd;
-use sha2::{Digest, Sha256};
 
 type Byte = u8;
 pub struct Shared {
     hash: String,
     buf_cap: u64,
-    buf_file: Mutex<File>,
-    most_matching: Mutex<usize>
+    bufs_home: PathBuf,
+    most_matching: Mutex<usize>,
+    hash_shader_exe: PathBuf,
 }
 
 fn main() {
@@ -22,15 +23,22 @@ fn main() {
     verify_input_hash(&hash);
     let cores: usize = thread::available_parallelism().expect("failed to get CPU core count").into();
     let ram_kb = sys_info::mem_info().expect("failed to get remaining RAM").avail;
-    let ram_kb_core = ram_kb / cores as u64;
+    let ram_kb_core = ram_kb / 2 / cores as u64;
     let buf_cap_display = ram_kb_core / 1024;
     let buf_cap = buf_cap_display * 1024;
 
     let path = "./payload";
+    let hash_shader_exe = env!("CARGO_BIN_FILE_SHA256_RGPU_sha256_rgpu");
     info!("Spawning {cores} threaded tasks, each limited to {buf_cap_display} MiB");
     info!("Highest matching payloads written to {path}");
-    let buf_file = OpenOptions::new().write(true).create(true).truncate(true).open(path).expect("failed to open {path}");
-    let shared = Arc::new(Shared { hash, buf_cap, buf_file: Mutex::new(buf_file), most_matching: Mutex::new(0) });
+    info!("Hash computation executable: {hash_shader_exe}");
+    let shared = Arc::new(Shared {
+        hash,
+        buf_cap,
+        bufs_home: PathBuf::from("/tmp/shat"),
+        most_matching: Mutex::new(0),
+        hash_shader_exe: PathBuf::from(hash_shader_exe),
+    });
 
     let responsibility_size = Byte::MAX / cores as Byte;
     let mut responsibility = 0..responsibility_size;
@@ -65,33 +73,66 @@ fn verify_input_hash(hash: &str) {
 }
 
 pub fn task(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>) {
+    let mut dir = shared.bufs_home.clone();
+    dir.push(format!("{id}"));
+
     for cap in 1..=shared.buf_cap {
+        let _ = fs::remove_dir(&dir);
+        fs::create_dir_all(&dir).expect("failed to create bufs dir");
+
         let size = cap.try_into().unwrap_or(usize::MAX);
         let mut buf = vec![0; size];
         let max_index = buf.len() - 1;
-        buf_dfs(id, Arc::clone(&shared), responsibility.clone(), &mut buf, max_index);
-        debug!("[Task {id}] expanding to {size} bytes");
+        let mut buf_files = Vec::with_capacity((responsibility.end - responsibility.start) as usize);
+        buf_files = buf_dfs(Arc::clone(&shared), responsibility.clone(), &mut buf, max_index, &dir, buf_files);
+
+        let output = std::process::Command::new(&shared.hash_shader_exe)
+            .args(buf_files)
+            .output()
+            .expect("Failed to run sha256_rgpu")
+            .stdout;
+        let output = String::from_utf8_lossy(&output);
+        let hashes: Vec<(&str, &str)> = output.lines()
+            .filter_map(|line| {
+                let mut blocks = line.split_whitespace();
+                blocks.next().zip(blocks.next())
+            })
+            .collect();
+
+        for (hash, file) in hashes {
+            let matching = compare_hash_right_to_left(&shared.hash, hash);
+            if set_most_matching(id, &shared, matching) {
+                report_matching(id, matching, file);
+            }
+        }
     }
 
     info!("[Task {id}] stopping: reached memory / architecture limit");
 }
 
-fn buf_dfs(id: usize, shared: Arc<Shared>, responsibility: Range<Byte>, buf: &mut [Byte], index: usize) {
+/// Returns a list of paths to buffer files.
+fn buf_dfs(
+    shared: Arc<Shared>,
+    responsibility: Range<Byte>,
+    buf: &mut [Byte],
+    index: usize,
+    buf_dir: &Path,
+    mut buf_files: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     for byte in responsibility.clone() {
         *buf.get_mut(index).unwrap_or_else(|| panic!("buf is prealloc to at least {index} bytes")) = byte;
         if index > 0 {
-            buf_dfs(id, Arc::clone(&shared), responsibility.clone(), buf, index - 1);
+            buf_files = buf_dfs(Arc::clone(&shared), responsibility.clone(), buf, index - 1, buf_dir, buf_files);
         }
 
-        let mut hasher = Sha256::new();
-        hasher.update(&buf);
-
-        let hashed = hex::encode(hasher.finalize());
-        let matching = compare_hash_right_to_left(&shared.hash, &hashed);
-        if set_most_matching(id, &shared, matching) {
-            report_matching(id, &shared, matching, buf);
-        }
+        let mut path = buf_dir.to_path_buf();
+        let file_id = buf_files.len();
+        path.push(format!("{file_id}"));
+        fs::write(&path, &buf).unwrap_or_else(|_| panic!("failed to write {}", path.to_string_lossy()));
+        buf_files.push(path);
     }
+
+    buf_files
 }
 
 /// Returns the matching characters.
@@ -120,15 +161,9 @@ fn set_most_matching(id: usize, shared: &Shared, matching: &str) -> bool {
 }
 
 
-fn report_matching(id: usize, shared: &Shared, matching: &str, buf: &[Byte]) {
-    info!("[Task {id}] {} chars matching ({matching})", matching.len());
-    {
-        let mut file = shared.buf_file.lock().expect("failed to lock buf_file mutex");
-        file.set_len(0).expect("failed to truncate buf_file");
-        file.seek(SeekFrom::Start(0)).expect("failed to seek buf_file");
-        file.write_all(buf).expect("failed to write buf");
-        file.flush().expect("failed to flush buf_file");
-    }
+fn report_matching(id: usize, matching: &str, buf_file: &str) {
+    let len = matching.len();
+    info!("[Task {id}] {len} chars matching ({matching}): {buf_file}");
 }
 
 fn shift_range<T: SaturatingAdd<Output = T>>(range: &Range<T>, size: &T) -> Range<T> {
